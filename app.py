@@ -6,6 +6,7 @@ import html
 import time
 
 import matplotlib
+import matplotlib.ticker
 import pandas as pd
 import streamlit as st
 
@@ -140,6 +141,9 @@ if not core.checkpoints_exist():
     st.stop()
 
 models, results = get_models()
+SAVED_STEPS = results["settings"]["steps"]
+if st.session_state.get("custom"):
+    models, results = st.session_state["custom"]
 
 # ---------------------------------------------------------------------------
 # header and sidebar
@@ -164,6 +168,27 @@ with st.sidebar:
         st.success("Never seen in training")
     else:
         st.info("Part of the training data")
+    st.divider()
+    st.header("Training steps")
+    n_steps = st.slider("Stop training after", 10, SAVED_STEPS, results["settings"]["steps"], step=10,
+                        help="Retrains both models from scratch and stops after this many steps. "
+                             "Every tab then uses the models as they were at that point.")
+    cur = results["settings"]["steps"]
+    if n_steps != cur:
+        if st.button(f"Train both models for {n_steps} steps", type="primary", width="stretch"):
+            bar = st.progress(0.0, text="Training...")
+
+            def _progress(name, step, steps, loss):
+                done = (0 if name == "basic" else steps) + step
+                bar.progress(done / (2 * steps), text=f"{NAMES[name]}: step {step}/{steps}")
+
+            if n_steps == SAVED_STEPS:
+                st.session_state.pop("custom", None)
+            else:
+                st.session_state["custom"] = core.train_custom(n_steps, progress=_progress)
+            st.rerun()
+    if st.session_state.get("custom"):
+        st.info(f"Models trained for {cur} steps only.")
     with st.expander("About the models"):
         s = results["settings"]
         st.write(f"GRU encoder-decoder, embedding {s['emb_dim']}, hidden size {s['hid_dim']}.  \n"
@@ -352,7 +377,14 @@ with tab_calc:
         ax.text(i, r["nll"], f"P = {r['p_target']:.3f}", ha="center", va="bottom", fontsize=8.5, color="#52606d")
     ax.set_ylabel("-ln P(target)")
     ax.set_xlabel("Target token at each step")
-    ax.set_ylim(0, max(r["nll"] for r in rows) * 1.35 + 1e-6)
+    # one fixed scale for both models and both decoder-input modes, so the bars can be compared
+    top = max(r["nll"]
+              for m in models.values()
+              for tf in (True, False)
+              for r in core.trace(m, date, teacher_forcing=tf)["rows"])
+    ax.set_ylim(0, top * 1.35 + 1e-6)
+    ax.ticklabel_format(axis="y", style="plain", useOffset=False)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FormatStrFormatter("%.3f" if top < 0.1 else "%.2f"))
     clean(ax)
     fig.tight_layout()
     show(fig)
@@ -426,39 +458,86 @@ with tab_decode:
 # Training
 # ---------------------------------------------------------------------------
 with tab_train:
+    n = results["settings"]["steps"]
+    L = {k: results[k]["loss"] for k in NAMES}
+
+    def smooth(v, w):
+        return [sum(v[max(0, i - w + 1):i + 1]) / len(v[max(0, i - w + 1):i + 1]) for i in range(len(v))]
+
+    def first_below(v, thr):
+        return next((i + 1 for i, x in enumerate(v) if x <= thr), None)
+
     a, b = st.columns(2, gap="large")
     for col, key in ((a, "basic"), (b, "attention")):
-        res = results[key]
         with col:
-            card(NAMES[key], f"{100 * res['accuracy']:.0f}%",
+            card(NAMES[key], f"{100 * results[key]['accuracy']:.0f}%",
                  f"exact match on {results['settings']['test_dates']} unseen dates  ·  "
-                 f"loss at step 500: {res['loss'][499]:.4f}", "good")
+                 f"loss after {n} steps: {L[key][-1]:.4f}", "good" if results[key]["accuracy"] >= 0.95 else "neutral")
 
-    fig, ax = plt.subplots(figsize=(8.5, 3.6), dpi=130)
+    c1, c2, c3 = st.columns([2, 1, 1])
+    upto = c1.slider("Show the curve up to step", min(10, n), n, n, key="upto")
+    window = c2.select_slider("Smoothing (steps)", [1, 5, 10, 20, 50], value=20,
+                              help="Average of the last N steps. 1 shows the raw loss of every batch.")
+    yscale = c3.radio("Loss axis", ["log", "linear"], horizontal=True)
+    mark = st.slider("Inspect step", 1, upto, upto, key="mark")
+
+    fig, ax = plt.subplots(figsize=(9, 4.2), dpi=130)
     for key, color in (("basic", GREY), ("attention", BLUE)):
-        v = results[key]["loss"]
-        smooth = [sum(v[max(0, i - 19):i + 1]) / len(v[max(0, i - 19):i + 1]) for i in range(len(v))]
-        ax.plot(range(1, len(v) + 1), smooth, color=color, linewidth=2.2, label=NAMES[key])
-    ax.axvline(500, color=GREY, linestyle=":", linewidth=1)
-    ax.text(510, 2, "step 500", color=GREY, fontsize=9)
-    ax.set_yscale("log")
-    ax.set_xlabel("Training step")
-    ax.set_ylabel("Loss per token")
-    ax.legend(frameon=False)
+        v = L[key][:upto]
+        xs = range(1, upto + 1)
+        ax.plot(xs, v, color=color, linewidth=0.8, alpha=0.25)
+        ax.plot(xs, smooth(v, window), color=color, linewidth=2.4, label=NAMES[key])
+        ax.scatter([mark], [smooth(L[key], window)[mark - 1]], color=color, s=36, zorder=5)
+        ax.annotate(f"{smooth(L[key], window)[mark - 1]:.4f}", (mark, smooth(L[key], window)[mark - 1]),
+                    textcoords="offset points", xytext=(-8, -16 if key == "attention" else 9), ha="right",
+                    fontsize=9, color=color, fontweight="bold",
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, lw=0.6))
+    ax.axvline(mark, color="#9aa5b1", linestyle=":", linewidth=1.2)
+    ax.set_yscale(yscale)
+    ax.set_xlim(0, upto + max(1, upto * 0.02))
+    ax.grid(True, which="major", color="#e4e7eb", linewidth=0.8)
+    if yscale == "log":
+        ax.grid(True, which="minor", color="#f0f2f4", linewidth=0.5)
+    ax.set_xlabel("Training step (one step = one batch of 64 dates)")
+    ax.set_ylabel("Loss per token" + (" (log scale)" if yscale == "log" else ""))
+    ax.set_title(f"Loss per token over the first {upto} training steps", fontsize=11, loc="left")
+    ax.legend(frameon=False, loc="upper right")
     clean(ax)
     fig.tight_layout()
     show(fig)
-    st.caption("Both models end at 100%. Attention only learns faster.")
+
+    lb, la = smooth(L["basic"], window)[mark - 1], smooth(L["attention"], window)[mark - 1]
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        card(f"Step {mark}: without attention", f"{lb:.4f}", f"loss per token (average of {window})", "neutral")
+    with d2:
+        card(f"Step {mark}: with attention", f"{la:.4f}", f"loss per token (average of {window})", "neutral")
+    with d3:
+        ratio = lb / la if la > 0 else float("inf")
+        card("Attention vs no attention", f"{ratio:.1f}x lower" if ratio >= 1 else f"{1 / ratio:.1f}x higher",
+             f"at step {mark}", "good" if ratio >= 1 else "bad")
+
+    thr_rows = []
+    for thr in (1.0, 0.1, 0.01):
+        sb, sa = first_below(smooth(L["basic"], 20), thr), first_below(smooth(L["attention"], 20), thr)
+        thr_rows.append({"Loss falls below": thr,
+                         "Without attention (step)": sb if sb else "not reached",
+                         "With attention (step)": sa if sa else "not reached"})
+    st.markdown("##### How fast does each model learn?")
+    st.dataframe(pd.DataFrame(thr_rows), hide_index=True, width="stretch")
+    st.caption("Steps needed before the smoothed loss (20 steps) first drops below each value. "
+               "Both models can reach 100% on unseen dates; attention mainly gets there in fewer steps.")
 
     with st.expander("Show the numbers"):
-        marks = (1, 100, 500, results["settings"]["steps"])
+        marks = sorted({m for m in (1, 100, 500, n) if m <= n})
         st.dataframe(pd.DataFrame([{
             "Model": NAMES[key],
-            **{f"Loss, step {m}": f"{results[key]['loss'][m - 1]:.4f}" for m in marks},
+            **{f"Loss, step {m}": f"{L[key][m - 1]:.4f}" for m in marks},
             "Exact match": f"{100 * results[key]['accuracy']:.0f}%",
             "Parameters": f"{results[key]['parameters']:,}",
         } for key in ("basic", "attention")]), hide_index=True, width="stretch")
     with st.expander("Train again from scratch"):
         st.write("Retrains both models (seed 0, under a minute) and gives the same numbers.")
         if st.button("Retrain both models"):
+            st.session_state.pop("custom", None)
             retrain()

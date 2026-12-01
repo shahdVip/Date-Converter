@@ -237,6 +237,27 @@ def train_all(progress=None):
     return results
 
 
+def train_custom(steps, progress=None):
+    """Trains both models from scratch for `steps` steps (used by the GUI's step selector).
+    The random generators are re-seeded before each model, so a run of N steps is the first N steps
+    of a longer run with the same seed. Nothing is written to disk."""
+    train_days, test_days = split_days(all_days())
+    random.seed(0)
+    torch.manual_seed(0)
+    models = build_models()
+    results = {"settings": dict(steps=steps, batch=BATCH, lr=LR, clip=CLIP, emb_dim=EMB_DIM,
+                                hid_dim=HID_DIM, train_dates=len(train_days), test_dates=len(test_days))}
+    for name, model in models.items():
+        random.seed(0)
+        torch.manual_seed(0)
+        history = train_model(model, train_days, steps=steps,
+                              progress=(lambda s, n, l, name=name: progress(name, s, n, l)) if progress else None)
+        model.eval()
+        results[name] = {"loss": history, "accuracy": exact_match(model, test_days),
+                         "parameters": sum(p.numel() for p in model.parameters())}
+    return models, results
+
+
 def checkpoints_exist():
     return all(os.path.exists(os.path.join(CHECKPOINTS, n)) for n in ("basic.pt", "attention.pt", "history.json"))
 
