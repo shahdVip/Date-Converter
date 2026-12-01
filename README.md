@@ -18,6 +18,8 @@ To train again (about 35 seconds on a CPU, same seed, same numbers as the report
 
 | Tab | Content | Report section |
 |---|---|---|
+| Overview | The encoder-decoder diagram filling in step by step (slider or Play), with or without attention arcs. | 3.1, 3.2 |
+| Gradient problem | Vanishing and exploding gradients measured with real autograd on a plain RNN and an LSTM, and the effect of gradient clipping. | 2 |
 | Convert a date | Type any date from 1990 to 2030. Both models answer, and the attention heatmap is drawn. | 3.1, 5 |
 | Step-by-step calculations | Encoder hidden states h1 to h4 and the context vector, the probability and loss at every decoder step (teacher forcing or inference), and the scores, softmax weights and context vector of attention for any output token. | 3.2, 3.3, 5 |
 | Greedy vs beam search | Beam search with k from 1 to 4, with the cumulative probability of the kept candidates. | 3.4 |
@@ -25,6 +27,8 @@ To train again (about 35 seconds on a CPU, same seed, same numbers as the report
 
 ## Files
 
+- `diagram.py`: the step-by-step encoder-decoder diagram.
+- `gradients.py`: the vanishing and exploding gradient measurements.
 - `core.py`: data, the two models, training, evaluation, beam search and the helpers behind the GUI.
 - `train.py`: trains both models and saves them in `checkpoints/`.
 - `app.py`: the Streamlit GUI.

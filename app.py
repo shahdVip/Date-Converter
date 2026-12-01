@@ -2,19 +2,42 @@
 Interactive demo for the report "Sequence-to-Sequence Models and Attention".
 Run with:  streamlit run app.py
 """
+import html
+import time
+
 import matplotlib
 import pandas as pd
 import streamlit as st
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
 
 import core
+import diagram
+import gradients
 
-BLUE, GREY, ORANGE = "#2b5c8a", "#8a8a8a", "#c8692f"
+BLUE, GREY, ORANGE, GOLD = "#2b5c8a", "#8a8a8a", "#c8692f", "#8a6d00"
+FILLS = {"blue": ("#dbe7f5", BLUE), "orange": ("#fbe0d0", ORANGE), "gold": ("#fdf0b0", GOLD),
+         "green": ("#dff0e4", "#3b8a5a"), "red": ("#fbdcd8", "#c0392b")}
 NAMES = {"basic": "Without attention", "attention": "With attention"}
 
 st.set_page_config(page_title="Seq2Seq date converter", layout="wide")
+st.markdown("""
+<style>
+.chip {display:inline-block; padding:4px 12px; margin:2px 4px 2px 0; border-radius:8px; border:2px solid;
+       font-family:monospace; font-size:0.95rem;}
+.arrow {font-size:1.4rem; color:#8a8a8a; margin:0 8px;}
+.card {border-radius:12px; padding:14px 18px; border-left:6px solid;}
+.card .small {font-size:0.85rem; color:#52606d;}
+.card .big {font-size:2rem; font-weight:700; line-height:1.2;}
+.card .sub {font-size:0.85rem; color:#52606d;}
+.good {background:#e8f4ec; border-color:#3b8a5a;} .bad {background:#fbe9e7; border-color:#c0392b;}
+.neutral {background:#eef2f7; border-color:#2b5c8a;}
+.legend {display:flex; gap:10px; flex-wrap:wrap; margin-top:6px;}
+.legend span {padding:5px 14px; border-radius:20px; border:2px solid; font-size:0.9rem;}
+</style>
+""", unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -32,6 +55,17 @@ def get_test_dates():
 
 def clean(ax):
     ax.spines[["top", "right"]].set_visible(False)
+
+
+def chips(tokens, kind):
+    bg, fg = FILLS[kind]
+    return "".join(f'<span class="chip" style="background:{bg};border-color:{fg}">{html.escape(t)}</span>'
+                   for t in tokens)
+
+
+def card(small, big, sub, kind):
+    st.markdown(f'<div class="card {kind}"><div class="small">{small}</div><div class="big">{big}</div>'
+                f'<div class="sub">{sub}</div></div>', unsafe_allow_html=True)
 
 
 def heatmap(W, rows, cols, size=(4.4, 3.6)):
@@ -54,6 +88,33 @@ def heatmap(W, rows, cols, size=(4.4, 3.6)):
 def show(fig, fixed=False):
     st.pyplot(fig, width="content" if fixed else "stretch")
     plt.close(fig)
+
+
+def beam_tree(steps, k):
+    """Beam search as a tree: one column per step, the k kept candidates as boxes."""
+    n = len(steps)
+    fig, ax = plt.subplots(figsize=(1.9 * n, 0.95 * k + 0.9), dpi=110)
+    ax.set_xlim(-0.6, n - 0.4)
+    ax.set_ylim(-k + 0.3, 1.0)
+    ax.axis("off")
+    pos = {}
+    for t, cands in enumerate(steps):
+        ax.text(t, 0.78, f"step {t + 1}", ha="center", fontsize=9, color=GREY)
+        for r, (seq, prob) in enumerate(cands):
+            y = -r
+            pos[(t, r)] = (t, y, seq)
+            best = r == 0
+            ax.add_patch(FancyBboxPatch((t - 0.4, y - 0.32), 0.8, 0.64, boxstyle="round,pad=0.02,rounding_size=0.08",
+                                        linewidth=2.2 if best else 1.2, edgecolor=BLUE if best else GREY,
+                                        facecolor="#dbe7f5" if best else "#f3f3f3", zorder=3))
+            ax.text(t, y + 0.08, seq.split(" ")[-1], ha="center", va="center", fontsize=11, family="monospace", zorder=4)
+            ax.text(t, y - 0.17, f"{prob:.3f}", ha="center", va="center", fontsize=8, color="#52606d", zorder=4)
+            if t > 0:
+                for (pt, pr), (px, py, pseq) in list(pos.items()):
+                    if pt == t - 1 and seq.startswith(pseq + " "):
+                        ax.plot([px + 0.4, t - 0.4], [py, y], color=BLUE if best else GREY, linewidth=1.6, zorder=1)
+    fig.tight_layout()
+    return fig
 
 
 # ---------------------------------------------------------------------------
@@ -84,8 +145,7 @@ models, results = get_models()
 # header and sidebar
 # ---------------------------------------------------------------------------
 st.title("Sequence-to-Sequence Models and Attention")
-st.caption("Running example of the report: converting \"25 November 2026\" into \"2026-11-25\" "
-           "with a GRU encoder-decoder, with and without attention.")
+st.caption("Running example: 25 November 2026  →  2026-11-25")
 
 with st.sidebar:
     st.header("Input")
@@ -98,73 +158,183 @@ with st.sidebar:
     except ValueError as error:
         st.error(str(error))
         st.stop()
-    st.write(f"**Understood as:** {date.day} {core.MONTHS[date.month - 1]} {date.year}")
-    st.write(f"**Expected output:** `{date.isoformat()}`")
+    st.markdown(chips(core.src_tokens(date)[:3], "blue") + '<span class="arrow">→</span>'
+                + chips([date.isoformat()], "orange"), unsafe_allow_html=True)
     if date in get_test_dates():
-        st.success("This date was never seen during training.")
+        st.success("Never seen in training")
     else:
-        st.info("This date was part of the training data.")
+        st.info("Part of the training data")
+    with st.expander("About the models"):
+        s = results["settings"]
+        st.write(f"GRU encoder-decoder, embedding {s['emb_dim']}, hidden size {s['hid_dim']}.  \n"
+                 f"{s['steps']} steps, batch {s['batch']}, Adam, teacher forcing, clipping at {s['clip']}.  \n"
+                 f"Trained on {s['train_dates']:,} dates, tested on {s['test_dates']} unseen dates.")
 
-    st.divider()
-    st.header("About")
-    s = results["settings"]
-    st.write(
-        f"Both models are GRU encoder-decoders (embedding {s['emb_dim']}, hidden size {s['hid_dim']}). "
-        f"They were trained for {s['steps']} steps (batch {s['batch']}, Adam, teacher forcing, gradient "
-        f"clipping at {s['clip']}) on {s['train_dates']:,} dates and tested on {s['test_dates']} unseen dates.")
-    st.caption("Report sections: encoder-decoder and context vector (3.1, 3.2), teacher forcing (3.3), "
-               "greedy and beam search (3.4), attention (5).")
-
-basic, attn = models["basic"], models["attention"]
-
-tab_convert, tab_calc, tab_decode, tab_train = st.tabs(
-    ["Convert a date", "Step-by-step calculations", "Greedy vs beam search", "Training and results"])
+tab_overview, tab_grad, tab_convert, tab_calc, tab_decode, tab_train = st.tabs(
+    ["Overview", "Gradient problem", "Convert a date", "Calculations", "Beam search", "Training"])
 
 # ---------------------------------------------------------------------------
-# Tab 1: convert
+# Overview: diagram that fills in step by step
+# ---------------------------------------------------------------------------
+with tab_overview:
+    c1, c2, c3 = st.columns([2, 3, 1], gap="large", vertical_alignment="bottom")
+    variant = c1.radio("Model", list(NAMES.values()), horizontal=True, key="ov_model")
+    step = c2.slider("Step", 0, 11, 11, key="ov_step")
+    play = c3.button("▶ Play")
+    key = "attention" if variant == NAMES["attention"] else "basic"
+    tr = core.trace(models[key], date, teacher_forcing=False)
+    src_toks = tr["src_tokens"]
+    out_toks = [r["choice"] for r in tr["rows"]]
+
+    def explain(s):
+        if s == 0:
+            return "Move the slider or press Play."
+        if s <= 4:
+            return f"The encoder reads `{src_toks[s - 1]}` and updates its state to h{s}."
+        if s == 5:
+            return "h4 becomes the context vector." + (" The decoder can also look back at h1 to h4."
+                                                       if key == "attention" else "")
+        j = s - 6
+        r = tr["rows"][j]
+        text = f"The decoder gets `{r['decoder_input']}` and writes `{r['choice']}` (probability {r['p_choice']:.3f})."
+        if key == "attention":
+            w = tr["attention"][j]
+            best = int(w.argmax())
+            text += f" It looks mostly at h{best + 1} (`{src_toks[best]}`)."
+        return text
+
+    def render(s):
+        weights = tr["attention"][s - 6] if key == "attention" and s >= 6 else None
+        return diagram.draw(src_toks, out_toks, s, weights)
+
+    holder, caption_box = st.empty(), st.empty()
+    if play:
+        for s in range(12):
+            fig = render(s)
+            holder.pyplot(fig)
+            plt.close(fig)
+            caption_box.markdown(f"**Step {s}.** {explain(s)}")
+            time.sleep(0.9)
+    else:
+        fig = render(step)
+        holder.pyplot(fig)
+        plt.close(fig)
+        caption_box.markdown(f"**Step {step}.** {explain(step)}")
+
+    legend = ('<div class="legend">'
+              f'<span style="background:#dbe7f5;border-color:{BLUE}">Encoder: reads the input</span>'
+              f'<span style="background:#fdf0b0;border-color:{GOLD}">Context vector: the summary</span>'
+              f'<span style="background:#fbe0d0;border-color:{ORANGE}">Decoder: writes the output</span>')
+    if key == "attention":
+        legend += f'<span style="background:#fff;border-color:{GOLD}">Arc thickness = attention weight</span>'
+    st.markdown(legend + "</div>", unsafe_allow_html=True)
+
+# ---------------------------------------------------------------------------
+# Gradient problem
+# ---------------------------------------------------------------------------
+with tab_grad:
+    g1, g2, g3 = st.columns(3, gap="large")
+    T = g1.slider("Sequence length", 5, 60, 30)
+    scale = g2.slider("Recurrent weight size (plain RNN)", 0.3, 3.0, 0.5, 0.05)
+    fbias = g3.slider("LSTM forget-gate bias", 0.0, 6.0, 4.0, 0.5,
+                      help="A larger bias keeps the forget gate close to 1, so the cell state is kept.")
+    rnn_g = gradients.rnn_profile(T, scale)
+    lstm_g = gradients.lstm_profile(T, fbias)
+
+    fig, ax = plt.subplots(figsize=(9, 3.7), dpi=130)
+    xs = list(range(1, T + 1))
+    ax.axhspan(1e-14, 1e-4, color="#f3d9d9", alpha=0.6, linewidth=0)
+    ax.axhspan(1e1, 1e9, color="#f3d9d9", alpha=0.6, linewidth=0)
+    ax.text(T, 2e-5, "vanished", ha="right", va="top", fontsize=9, color="#9b3d3d")
+    ax.text(T, 2e1, "exploded", ha="right", va="bottom", fontsize=9, color="#9b3d3d")
+    ax.plot(xs, [max(v, 1e-14) for v in rnn_g], color=ORANGE, linewidth=2.4, marker="o", markersize=3,
+            label=f"Plain RNN (weight size {scale})")
+    ax.plot(xs, [max(v, 1e-14) for v in lstm_g], color=BLUE, linewidth=2.4, marker="o", markersize=3,
+            label=f"LSTM (forget bias {fbias})")
+    ax.set_yscale("log")
+    ax.set_ylim(1e-12, 1e6)
+    ax.set_xlim(0.5, T + 0.5)
+    ax.set_xlabel(f"Input step t   (the loss is computed at step {T})")
+    ax.set_ylabel("Gradient reaching step t")
+    ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2)
+    clean(ax)
+    fig.tight_layout()
+    show(fig)
+
+    m1, m2 = st.columns(2, gap="large")
+    for col, name, prof in ((m1, "Plain RNN", rnn_g), (m2, f"LSTM, forget bias {fbias}", lstm_g)):
+        label, ratio = gradients.verdict(prof)
+        kind = {"stable": "good", "vanishing": "bad", "exploding": "bad"}[label]
+        with col:
+            card(name, label.upper(), f"first step gets {ratio:.1e} × the signal of the last step", kind)
+
+    before, after = gradients.clipping_demo(T, scale)
+    st.markdown("##### Gradient clipping")
+    fig, ax = plt.subplots(figsize=(9, 1.5), dpi=130)
+    ax.barh([1, 0], [before, after], color=[ORANGE, BLUE], height=0.55)
+    ax.axvline(5.0, color=GREY, linestyle="--", linewidth=1.2)
+    ax.text(5.0, 1.55, " limit 5.0", color=GREY, fontsize=9, va="center")
+    ax.set_xscale("log")
+    ax.set_xlim(0.1, max(1e3, before * 3))
+    ax.set_yticks([1, 0], ["before", "after clipping"])
+    for y, v in ((1, before), (0, after)):
+        ax.text(v * 1.15, y, f"{v:,.1f}", va="center", fontsize=9)
+    ax.set_xlabel("Gradient norm of the weights (log scale)")
+    clean(ax)
+    fig.tight_layout()
+    show(fig)
+    st.caption("Clipping shrinks an exploding gradient. It cannot bring back one that vanished. "
+               "Raise the weight size above 1.5 to see it act.")
+
+    with st.expander("Details"):
+        st.write(
+            f"Each step multiplies the gradient by at most about the weight size, so over {T - 1} steps it can change "
+            f"by up to {scale}^{T - 1} = {scale ** (T - 1):.1e}. When it shrinks this is close to the measured value; "
+            f"when it grows, tanh saturates and the real growth is smaller. The values are real PyTorch gradients "
+            f"of small untrained networks.\n\n"
+            f"The LSTM keeps a cell state and a forget gate. When the gate stays near 1 the gradient flows through "
+            f"the cell state almost unchanged. With a bias of 0 the LSTM loses the signal too, so what helps is "
+            f"the gate learning to remember. The GRU does the same with its update gate.\n\n"
+            f"In this project's date task T is only 4 ({scale}^3 = {scale ** 3:.2f}), so neither problem matters there.")
+
+# ---------------------------------------------------------------------------
+# Convert a date
 # ---------------------------------------------------------------------------
 with tab_convert:
-    st.subheader("Both models, same input")
     cols = st.columns(2, gap="large")
     for col, key in zip(cols, ("basic", "attention")):
         text_out, tokens, attention = core.convert(models[key], date)
+        ok = text_out == date.isoformat()
         with col:
             st.markdown(f"#### {NAMES[key]}")
-            st.markdown("**Input tokens:** " + " ".join(f"`{t}`" for t in core.src_tokens(date)))
-            st.markdown("**Output tokens:** " + " ".join(f"`{t}`" for t in tokens))
-            if text_out == date.isoformat():
-                st.success(f"Output: **{text_out}**  (correct)")
-            else:
-                st.error(f"Output: **{text_out}**  (expected {date.isoformat()})")
+            st.markdown("**Input** &nbsp;" + chips(core.src_tokens(date), "blue"), unsafe_allow_html=True)
+            st.markdown("**Output** " + chips(tokens, "orange"), unsafe_allow_html=True)
+            card("Output", text_out, "correct" if ok else f"expected {date.isoformat()}", "good" if ok else "bad")
             if attention is not None:
-                st.caption("Attention weights: each row is one output token and sums to 1.")
                 show(heatmap(attention, tokens, core.src_tokens(date)), fixed=True)
             else:
-                st.info("The decoder only receives the context vector c = h4 (the last encoder state), "
-                        "so there are no attention weights to show.")
-    st.markdown(
-        "**How to read the heatmap.** For the output token \"11\" the model puts its weight on \"November\", "
-        "and for \"25\" on the input \"25\", which is the reordering the task needs. The year and the "
-        "separators mostly look at the end-of-sequence token, because the recurrent encoder has already "
-        "read the whole input by then.")
+                card("No attention weights", "c = h4", "the only thing the decoder receives about the input", "neutral")
+    with st.expander("How to read the heatmap"):
+        st.write("Each row is one output token and sums to 1. \"11\" looks at \"November\" and \"25\" at the input "
+                 "\"25\", which is the reordering the task needs. The year and the separators mostly look at the "
+                 "end-of-sequence token, because the recurrent encoder has already read the whole input by then.")
 
 # ---------------------------------------------------------------------------
-# Tab 2: calculations
+# Calculations
 # ---------------------------------------------------------------------------
 with tab_calc:
     c1, c2 = st.columns(2)
     key = c1.radio("Model", list(NAMES), format_func=NAMES.get, horizontal=True, key="calc_model")
-    mode = c2.radio("Decoder input", ["Ground truth (teacher forcing, training)",
-                                      "Its own previous prediction (inference)"], key="calc_mode")
-    teacher = mode.startswith("Ground")
-    tr = core.trace(models[key], date, teacher_forcing=teacher)
+    mode = c2.radio("Decoder input", ["Ground truth (training)", "Own prediction (inference)"], horizontal=True,
+                    key="calc_mode")
+    tr = core.trace(models[key], date, teacher_forcing=mode.startswith("Ground"))
+    rows = tr["rows"]
 
-    # --- encoder -----------------------------------------------------------
-    st.subheader("1. Encoder: hidden states and the context vector")
-    left, right = st.columns([3, 2], gap="large")
+    st.markdown("##### 1. Encoder")
+    left, right = st.columns([3, 1], gap="large")
     with left:
         H = tr["encoder_states"]
-        fig, ax = plt.subplots(figsize=(7, 2.2), dpi=150)
+        fig, ax = plt.subplots(figsize=(7, 2.1), dpi=130)
         im = ax.imshow(H, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
         ax.set_yticks(range(4), [f"h{i + 1}  ({t})" for i, t in enumerate(tr["src_tokens"])])
         ax.set_xlabel("The 64 numbers of each hidden state")
@@ -172,128 +342,123 @@ with tab_calc:
         fig.tight_layout()
         show(fig)
     with right:
-        st.write("The encoder reads the four input tokens one at a time and updates its hidden state "
-                 "after each one, which gives h1 to h4.")
-        st.write("**Context vector:** c = h4, the last row. First values: "
-                 + ", ".join(f"{v:.2f}" for v in H[-1][:6]) + ", ...")
-        if key == "basic":
-            st.write("This single vector is everything the decoder is told about the date.")
-        else:
-            st.write("With attention the decoder can also look at h1 to h4 at every step.")
+        card("Context vector", "c = h4", "the last row", "neutral")
 
-    # --- decoder -----------------------------------------------------------
-    st.subheader("2. Decoder: probabilities and loss at each step")
-    rows = tr["rows"]
-    table = pd.DataFrame({
-        "Step": [r["step"] for r in rows],
-        "Decoder input": [r["decoder_input"] for r in rows],
-        "Target": [r["target"] for r in rows],
-        "P(target)": [f"{r['p_target']:.4f}" for r in rows],
-        "-ln P(target)": [f"{r['nll']:.4f}" for r in rows],
-        "Model's choice": [r["choice"] for r in rows],
-        "P(choice)": [f"{r['p_choice']:.4f}" for r in rows],
-        "Top 3 candidates": ["   ".join(f"{t} ({p:.3f})" for t, p in r["top3"]) for r in rows],
-    })
-    st.dataframe(table, hide_index=True, width="stretch")
+    st.markdown("##### 2. Decoder: probability and loss at each step")
+    fig, ax = plt.subplots(figsize=(9, 2.3), dpi=130)
+    ax.bar(range(6), [r["nll"] for r in rows], color=ORANGE, width=0.55)
+    ax.set_xticks(range(6), [f"{r['target']}" for r in rows], family="monospace")
+    for i, r in enumerate(rows):
+        ax.text(i, r["nll"], f"P = {r['p_target']:.3f}", ha="center", va="bottom", fontsize=8.5, color="#52606d")
+    ax.set_ylabel("-ln P(target)")
+    ax.set_xlabel("Target token at each step")
+    ax.set_ylim(0, max(r["nll"] for r in rows) * 1.35 + 1e-6)
+    clean(ax)
+    fig.tight_layout()
+    show(fig)
     product = 1.0
     for r in rows:
         product *= r["p_target"]
     total = sum(r["nll"] for r in rows)
     m1, m2, m3 = st.columns(3)
-    m1.metric("Probability of the whole target", f"{product:.4f}")
-    m2.metric("Loss (sum of -ln P)", f"{total:.4f}")
-    m3.metric("Loss per token", f"{total / len(rows):.4f}")
-    st.latex(r"L = -\sum_t \log p(y_t \mid y_{<t}, x)")
-    st.caption("This is the same calculation as Table 1 of the report, with the real probabilities of the "
-               "trained model instead of illustrative ones. A trained model is very sure of every token, "
-               "so the loss is close to zero.")
+    with m1:
+        card("Probability of the whole target", f"{product:.4f}", "product of the six P values", "neutral")
+    with m2:
+        card("Loss", f"{total:.4f}", "sum of -ln P", "neutral")
+    with m3:
+        card("Loss per token", f"{total / len(rows):.4f}", "what training minimizes", "neutral")
 
-    # --- attention detail --------------------------------------------------
+    with st.expander("Show the full table (Table 1 of the report, with real values)"):
+        st.dataframe(pd.DataFrame({
+            "Step": [r["step"] for r in rows],
+            "Decoder input": [r["decoder_input"] for r in rows],
+            "Target": [r["target"] for r in rows],
+            "P(target)": [f"{r['p_target']:.4f}" for r in rows],
+            "-ln P(target)": [f"{r['nll']:.4f}" for r in rows],
+            "Model's choice": [r["choice"] for r in rows],
+            "Top 3": ["   ".join(f"{t} ({p:.3f})" for t, p in r["top3"]) for r in rows],
+        }), hide_index=True, width="stretch")
+        st.latex(r"L = -\sum_t \log p(y_t \mid y_{<t}, x)")
+
     if key == "attention":
-        st.subheader("3. Attention at one output step")
+        st.markdown("##### 3. Attention at one output step")
         labels = [f"{r['step']}: {r['target']}" for r in rows]
         pick = st.select_slider("Output token", options=labels, value=labels[2])
         t = labels.index(pick)
         weights, scores = tr["attention"][t], tr["scores"][t]
-        a, b = st.columns([2, 3], gap="large")
-        with a:
-            st.dataframe(pd.DataFrame({
-                "Input token": tr["src_tokens"],
-                "Score (h_i . s_t)": [f"{v:.2f}" for v in scores],
-                "Weight (softmax)": [f"{v:.4f}" for v in weights],
-            }), hide_index=True, width="stretch")
-        with b:
-            fig, ax = plt.subplots(figsize=(5, 2.2), dpi=150)
-            ax.bar(range(4), weights, color=BLUE)
-            ax.set_xticks(range(4), [f"h{i + 1}\n{t_}" for i, t_ in enumerate(tr["src_tokens"])])
-            ax.set_ylim(0, 1.05)
-            ax.set_ylabel("Attention weight")
-            clean(ax)
-            fig.tight_layout()
-            show(fig)
-        terms = " + ".join(f"{w:.2f}·h{i + 1}" for i, w in enumerate(weights))
-        st.markdown(f"**Context vector for this step:** c = {terms}")
-        st.caption("Steps: dot-product scores of the decoder state with every encoder state, softmax to get "
-                   "the weights, weighted sum of the encoder states (Luong et al., 2015).")
+        fig, ax = plt.subplots(figsize=(7, 2.3), dpi=130)
+        ax.bar(range(4), weights, color=BLUE, width=0.55)
+        ax.set_xticks(range(4), [f"h{i + 1}\n{t_}" for i, t_ in enumerate(tr["src_tokens"])])
+        for i in range(4):
+            ax.text(i, weights[i] + 0.02, f"{weights[i]:.2f}", ha="center", fontsize=9)
+            ax.text(i, -0.42, f"score {scores[i]:.1f}", ha="center", fontsize=8, color=GREY)
+        ax.set_ylim(0, 1.15)
+        ax.set_ylabel("Attention weight")
+        clean(ax)
+        fig.tight_layout()
+        show(fig)
+        st.caption("score (dot product with each encoder state) → softmax → weight → weighted sum = context vector")
 
 # ---------------------------------------------------------------------------
-# Tab 3: greedy vs beam search
+# Beam search
 # ---------------------------------------------------------------------------
 with tab_decode:
     c1, c2 = st.columns(2)
     key = c1.radio("Model", list(NAMES), format_func=NAMES.get, horizontal=True, key="beam_model")
     k = c2.slider("Beam size k", 1, 4, 2)
     steps = core.beam_search(models[key], date, k)
-    records = []
-    for i, cands in enumerate(steps, start=1):
-        for rank, (seq, prob) in enumerate(cands, start=1):
-            records.append({"Step": i, "Rank": rank, "Candidate sequence": seq,
-                            "Cumulative probability": f"{prob:.4f}"})
-    st.dataframe(pd.DataFrame(records), hide_index=True, width="stretch", height=35 * (len(records) + 1) + 3)
+    show(beam_tree(steps, k), fixed=True)
     greedy = core.convert(models[key], date)[0]
     best = steps[-1][0][0].replace(" <eos>", "").replace(" ", "")
-    st.write(f"**Greedy decoding:** `{greedy}`      **Beam search (k={k}), best candidate:** `{best}`")
-    st.caption("At every step the beam keeps the k most probable partial sequences. The trained model puts "
-               "almost all of its probability on one token at each step, so beam search and greedy "
-               "decoding agree here. The report's Section 3.4 table uses illustrative probabilities to show "
-               "a case where they differ.")
+    g1, g2 = st.columns(2)
+    with g1:
+        card("Greedy decoding", greedy, "", "neutral")
+    with g2:
+        card(f"Beam search, k = {k}", best, "best candidate", "neutral")
+    st.caption("Boxes show the last token of each kept candidate and its cumulative probability. "
+               "This model is so sure of each token that both methods agree.")
+    with st.expander("Show the numbers"):
+        st.dataframe(pd.DataFrame([{"Step": i, "Rank": r, "Candidate": seq, "Probability": f"{p:.4f}"}
+                                   for i, cands in enumerate(steps, 1) for r, (seq, p) in enumerate(cands, 1)]),
+                     hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------------------
-# Tab 4: training and results
+# Training
 # ---------------------------------------------------------------------------
 with tab_train:
-    st.subheader("Training loss")
-    fig, ax = plt.subplots(figsize=(8, 3.8), dpi=150)
+    a, b = st.columns(2, gap="large")
+    for col, key in ((a, "basic"), (b, "attention")):
+        res = results[key]
+        with col:
+            card(NAMES[key], f"{100 * res['accuracy']:.0f}%",
+                 f"exact match on {results['settings']['test_dates']} unseen dates  ·  "
+                 f"loss at step 500: {res['loss'][499]:.4f}", "good")
+
+    fig, ax = plt.subplots(figsize=(8.5, 3.6), dpi=130)
     for key, color in (("basic", GREY), ("attention", BLUE)):
         v = results[key]["loss"]
         smooth = [sum(v[max(0, i - 19):i + 1]) / len(v[max(0, i - 19):i + 1]) for i in range(len(v))]
-        ax.plot(range(1, len(v) + 1), smooth, color=color, linewidth=2, label=NAMES[key])
+        ax.plot(range(1, len(v) + 1), smooth, color=color, linewidth=2.2, label=NAMES[key])
+    ax.axvline(500, color=GREY, linestyle=":", linewidth=1)
+    ax.text(510, 2, "step 500", color=GREY, fontsize=9)
     ax.set_yscale("log")
     ax.set_xlabel("Training step")
-    ax.set_ylabel("Loss per token (log scale)")
+    ax.set_ylabel("Loss per token")
     ax.legend(frameon=False)
     clean(ax)
     fig.tight_layout()
     show(fig)
-    st.caption("Smoothed over 20 steps.")
+    st.caption("Both models end at 100%. Attention only learns faster.")
 
-    st.subheader("Results")
-    marks = (1, 100, 500, results["settings"]["steps"])
-    table = pd.DataFrame([{
-        "Model": NAMES[key],
-        **{f"Loss, step {m}": f"{results[key]['loss'][m - 1]:.4f}" for m in marks},
-        f"Exact match on {results['settings']['test_dates']} unseen dates": f"{100 * results[key]['accuracy']:.0f}%",
-        "Parameters": f"{results[key]['parameters']:,}",
-    } for key in ("basic", "attention")])
-    st.dataframe(table, hide_index=True, width="stretch")
-    st.markdown(
-        "Both models convert every unseen date correctly, so on a task this short attention does not "
-        "improve the final answer. It makes the model learn faster, because the decoder can reach the "
-        "right input token directly. A date has only four input tokens, so one context vector can still "
-        "hold all of the information; the bottleneck only becomes a limit for longer inputs.")
-
+    with st.expander("Show the numbers"):
+        marks = (1, 100, 500, results["settings"]["steps"])
+        st.dataframe(pd.DataFrame([{
+            "Model": NAMES[key],
+            **{f"Loss, step {m}": f"{results[key]['loss'][m - 1]:.4f}" for m in marks},
+            "Exact match": f"{100 * results[key]['accuracy']:.0f}%",
+            "Parameters": f"{results[key]['parameters']:,}",
+        } for key in ("basic", "attention")]), hide_index=True, width="stretch")
     with st.expander("Train again from scratch"):
-        st.write("Retrains both models with the settings above (seed 0), which takes under a minute "
-                 "and reproduces the same numbers.")
+        st.write("Retrains both models (seed 0, under a minute) and gives the same numbers.")
         if st.button("Retrain both models"):
             retrain()
