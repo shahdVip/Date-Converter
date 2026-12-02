@@ -258,6 +258,89 @@ def train_custom(steps, progress=None):
     return models, results
 
 
+def make_split(train_n, test_n=400, val_n=400, seed=0):
+    """Experiment split: a fixed test set and validation set, and a training set of `train_n` dates
+    taken from the remaining dates. The report's example stays in the test set."""
+    random.seed(seed)
+    days = [d for d in all_days() if d != DEMO]
+    random.shuffle(days)
+    test = days[:test_n - 1] + [DEMO]
+    val = days[test_n - 1:test_n - 1 + val_n]
+    rest = days[test_n - 1 + val_n:]
+    return rest[:train_n], val, test
+
+
+def max_train_dates(test_n=400, val_n=400):
+    return len(all_days()) - 1 - (test_n - 1) - val_n
+
+
+@torch.no_grad()
+def eval_loss(model, dates):
+    """Loss per token on `dates` with the correct previous token given (teacher forcing)."""
+    model.eval()
+    src, trg = to_tensors(dates)
+    logits = model(src, trg, max_len=MAX_LEN, teacher_forcing_ratio=1.0)
+    return F.cross_entropy(logits.reshape(-1, logits.size(-1)), trg.reshape(-1)).item()
+
+
+def train_experiment(train_n, max_steps=STEPS, early_stop=False, patience=5, min_gain=0.01,
+                     eval_every=25, progress=None):
+    """Trains both models side by side on the same batches (same step count, fair comparison).
+    Every `eval_every` steps the validation loss of each model is measured. With early stopping on,
+    training stops for BOTH models as soon as one of them has not improved its validation loss by
+    at least `min_gain` (relative) for `patience` checks in a row."""
+    train, val, test = make_split(train_n)
+    random.seed(0)
+    torch.manual_seed(0)
+    models = build_models()
+    opts = {k: torch.optim.Adam(m.parameters(), lr=LR) for k, m in models.items()}
+    rng = random.Random(1)
+    batch = min(BATCH, len(train))
+    hist = {k: [] for k in models}
+    val_hist = {k: [] for k in models}
+    best = {k: float("inf") for k in models}
+    bad = {k: 0 for k in models}
+    stopped_at, reason, stopper = max_steps, None, None
+    for step in range(1, max_steps + 1):
+        src, trg = to_tensors(rng.sample(train, batch))
+        for k, model in models.items():
+            model.train()
+            logits = model(src, trg, max_len=MAX_LEN, teacher_forcing_ratio=1.0)
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), trg.reshape(-1))
+            opts[k].zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), CLIP)
+            opts[k].step()
+            hist[k].append(loss.item())
+        if step % eval_every == 0 or step == max_steps:
+            for k, model in models.items():
+                v = eval_loss(model, val)
+                val_hist[k].append([step, v])
+                if v < best[k] * (1 - min_gain):
+                    best[k], bad[k] = v, 0
+                else:
+                    bad[k] += 1
+            if early_stop and any(b >= patience for b in bad.values()):
+                stopped_at = step
+                stopper = [k for k, b in bad.items() if b >= patience]
+                break
+        if progress and (step == 1 or step % 25 == 0):
+            progress(step, max_steps)
+    train_sample = train[:400]
+    results = {"settings": dict(steps=stopped_at, max_steps=max_steps, batch=batch, lr=LR, clip=CLIP,
+                                emb_dim=EMB_DIM, hid_dim=HID_DIM, train_dates=len(train),
+                                val_dates=len(val), test_dates=len(test), early_stop=early_stop,
+                                patience=patience, min_gain=min_gain, eval_every=eval_every,
+                                stopped_early=stopper is not None, stopper=stopper)}
+    for k, model in models.items():
+        model.eval()
+        results[k] = {"loss": hist[k], "val": val_hist[k], "accuracy": exact_match(model, test),
+                      "train_accuracy": exact_match(model, train_sample),
+                      "parameters": sum(p.numel() for p in model.parameters())}
+    results["train_set"] = set(train)
+    return models, results
+
+
 def checkpoints_exist():
     return all(os.path.exists(os.path.join(CHECKPOINTS, n)) for n in ("basic.pt", "attention.pt", "history.json"))
 

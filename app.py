@@ -164,36 +164,50 @@ with st.sidebar:
         st.stop()
     st.markdown(chips(core.src_tokens(date)[:3], "blue") + '<span class="arrow">→</span>'
                 + chips([date.isoformat()], "orange"), unsafe_allow_html=True)
-    if date in get_test_dates():
+    seen = date in results["train_set"] if "train_set" in results else date not in get_test_dates()
+    if not seen:
         st.success("Never seen in training")
     else:
         st.info("Part of the training data")
     st.divider()
-    st.header("Training steps")
-    n_steps = st.slider("Stop training after", 10, SAVED_STEPS, results["settings"]["steps"], step=10,
-                        help="Retrains both models from scratch and stops after this many steps. "
-                             "Every tab then uses the models as they were at that point.")
-    cur = results["settings"]["steps"]
-    if n_steps != cur:
-        if st.button(f"Train both models for {n_steps} steps", type="primary", width="stretch"):
-            bar = st.progress(0.0, text="Training...")
+    st.header("Experiment")
+    total_days = len(core.all_days())
+    sizes = [20, 50, 100, 200, 500, 1000, 2000, 5000, core.max_train_dates()]
+    train_n = st.select_slider(
+        "Training data", sizes, value=sizes[-1],
+        format_func=lambda n: f"{n:,} dates ({100 * n / total_days:.1f}%)",
+        help="How many dates the models may learn from. The test set (400 dates) and a validation set "
+             "(400 dates) are always kept apart, so a smaller training set means a bigger share of "
+             "unseen dates.")
+    max_steps = st.slider("Maximum training steps", 100, 3000, SAVED_STEPS, step=100)
+    early = st.toggle("Early stopping", value=False,
+                      help="Both models train side by side on the same batches. Training stops for BOTH as "
+                           "soon as one of them stops improving on the validation dates.")
+    patience = 5
+    if early:
+        patience = st.slider("Patience (checks)", 2, 20, 5,
+                             help="One check every 25 steps. Stop when a model has not improved its "
+                                  "validation loss by 1% in this many checks in a row.")
+    if st.button("Train both models", type="primary", width="stretch"):
+        bar = st.progress(0.0, text="Training...")
 
-            def _progress(name, step, steps, loss):
-                done = (0 if name == "basic" else steps) + step
-                bar.progress(done / (2 * steps), text=f"{NAMES[name]}: step {step}/{steps}")
+        def _progress(step, steps):
+            bar.progress(step / steps, text=f"Training both models: step {step}/{steps}")
 
-            if n_steps == SAVED_STEPS:
-                st.session_state.pop("custom", None)
-            else:
-                st.session_state["custom"] = core.train_custom(n_steps, progress=_progress)
-            st.rerun()
+        st.session_state["custom"] = core.train_experiment(train_n, max_steps, early, patience,
+                                                           progress=_progress)
+        st.rerun()
     if st.session_state.get("custom"):
-        st.info(f"Models trained for {cur} steps only.")
+        if st.button("Back to the report models", width="stretch"):
+            st.session_state.pop("custom", None)
+            st.rerun()
     with st.expander("About the models"):
         s = results["settings"]
         st.write(f"GRU encoder-decoder, embedding {s['emb_dim']}, hidden size {s['hid_dim']}.  \n"
                  f"{s['steps']} steps, batch {s['batch']}, Adam, teacher forcing, clipping at {s['clip']}.  \n"
                  f"Trained on {s['train_dates']:,} dates, tested on {s['test_dates']} unseen dates.")
+        if s.get("stopped_early"):
+            st.write(f"Early stop at step {s['steps']} of {s['max_steps']}.")
 
 tab_overview, tab_grad, tab_convert, tab_calc, tab_decode, tab_train = st.tabs(
     ["Overview", "Gradient problem", "Convert a date", "Calculations", "Beam search", "Training"])
@@ -458,75 +472,166 @@ with tab_decode:
 # Training
 # ---------------------------------------------------------------------------
 with tab_train:
-    n = results["settings"]["steps"]
+    S = results["settings"]
+    n = S["steps"]
     L = {k: results[k]["loss"] for k in NAMES}
+    V = {k: results[k].get("val", []) for k in NAMES}
+    tag = (n, S["train_dates"])
 
     def smooth(v, w):
-        return [sum(v[max(0, i - w + 1):i + 1]) / len(v[max(0, i - w + 1):i + 1]) for i in range(len(v))]
+        out, run = [], 0.0
+        for i, x in enumerate(v):
+            run += x
+            if i >= w:
+                run -= v[i - w]
+            out.append(run / min(i + 1, w))
+        return out
 
     def first_below(v, thr):
         return next((i + 1 for i, x in enumerate(v) if x <= thr), None)
 
+    # ---- what was trained
+    share = 100 * S["train_dates"] / len(core.all_days())
+    line = (f"**{S['train_dates']:,} training dates** ({share:.1f}% of all dates)"
+            + (f" · {S['val_dates']} validation · **{S['test_dates']} test dates** never seen" if "val_dates" in S
+               else f" · {S['test_dates']} test dates never seen") + f" · **{n} steps**")
+    st.markdown(line)
+    if S.get("stopped_early"):
+        who = " and ".join(NAMES[k] for k in S["stopper"]).lower()
+        st.success(f"Early stop at step {n} of {S['max_steps']}: the model {who} stopped improving on the "
+                   f"validation dates, so both models were stopped together.")
+    elif S.get("early_stop"):
+        st.info(f"Early stopping was on, but neither model stopped improving before step {S['max_steps']}.")
+
     a, b = st.columns(2, gap="large")
     for col, key in ((a, "basic"), (b, "attention")):
+        r = results[key]
+        acc = r["accuracy"]
+        sub = f"exact match on {S['test_dates']} unseen dates"
+        if "train_accuracy" in r:
+            sub += f"  ·  on training dates: {100 * r['train_accuracy']:.0f}%"
         with col:
-            card(NAMES[key], f"{100 * results[key]['accuracy']:.0f}%",
-                 f"exact match on {results['settings']['test_dates']} unseen dates  ·  "
-                 f"loss after {n} steps: {L[key][-1]:.4f}", "good" if results[key]["accuracy"] >= 0.95 else "neutral")
+            card(NAMES[key], f"{100 * acc:.0f}%", sub + f"  ·  final loss {L[key][-1]:.4f}",
+                 "good" if acc >= 0.95 else "bad" if acc < 0.7 else "neutral")
 
     c1, c2, c3 = st.columns([2, 1, 1])
-    upto = c1.slider("Show the curve up to step", min(10, n), n, n, key="upto")
-    window = c2.select_slider("Smoothing (steps)", [1, 5, 10, 20, 50], value=20,
+    upto = c1.slider("Show the curve up to step", min(10, n), n, n, key=f"upto{tag}")
+    window = c2.select_slider("Smoothing (steps)", [1, 5, 10, 20, 50], value=20, key=f"win{tag}",
                               help="Average of the last N steps. 1 shows the raw loss of every batch.")
-    yscale = c3.radio("Loss axis", ["log", "linear"], horizontal=True)
-    mark = st.slider("Inspect step", 1, upto, upto, key="mark")
+    yscale = c3.radio("Loss axis", ["log", "linear"], horizontal=True, key=f"ys{tag}")
+    c4, c5 = st.columns([2, 1])
+    mark = c4.slider("Inspect step", 1, upto, upto, key=f"mark{tag}")
+    thr = c5.select_slider("Loss level to compare", [1.0, 0.3, 0.1, 0.03, 0.01], value=0.1, key=f"thr{tag}",
+                           help="The horizontal line in the plot: at which step does each model reach this loss?")
 
-    fig, ax = plt.subplots(figsize=(9, 4.2), dpi=130)
-    for key, color in (("basic", GREY), ("attention", BLUE)):
-        v = L[key][:upto]
-        xs = range(1, upto + 1)
-        ax.plot(xs, v, color=color, linewidth=0.8, alpha=0.25)
-        ax.plot(xs, smooth(v, window), color=color, linewidth=2.4, label=NAMES[key])
-        ax.scatter([mark], [smooth(L[key], window)[mark - 1]], color=color, s=36, zorder=5)
-        ax.annotate(f"{smooth(L[key], window)[mark - 1]:.4f}", (mark, smooth(L[key], window)[mark - 1]),
-                    textcoords="offset points", xytext=(-8, -16 if key == "attention" else 9), ha="right",
-                    fontsize=9, color=color, fontweight="bold",
-                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, lw=0.6))
+    sb, sa = smooth(L["basic"], window), smooth(L["attention"], window)
+    xs = list(range(1, upto + 1))
+    ratio = [(x / y if y > 0 else float("nan")) for x, y in zip(sb, sa)]
+
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(9.5, 6.6), dpi=130, sharex=True,
+                                  gridspec_kw={"height_ratios": [3.2, 1.2], "hspace": 0.08})
+    # the gap between the two curves, shaded: this is what attention gains
+    ax.fill_between(xs, sa[:upto], sb[:upto], where=[x > y for x, y in zip(sb[:upto], sa[:upto])],
+                    color=BLUE, alpha=0.10, linewidth=0, label="gap: what attention gains")
+    for key, color, sm in (("basic", GREY, sb), ("attention", BLUE, sa)):
+        ax.plot(xs, L[key][:upto], color=color, linewidth=0.7, alpha=0.22)
+        ax.plot(xs, sm[:upto], color=color, linewidth=2.4, label=f"{NAMES[key]} (training loss)")
+        vv = [p for p in V[key] if p[0] <= upto]
+        if vv:
+            ax.plot([p[0] for p in vv], [p[1] for p in vv], color=color, linewidth=1.3, linestyle="--",
+                    marker="o", markersize=3, label=f"{NAMES[key]} (validation loss)")
+        ax.scatter([mark], [sm[mark - 1]], color=color, s=36, zorder=5)
+        ax.annotate(f"{sm[mark - 1]:.4f}", (mark, sm[mark - 1]), textcoords="offset points",
+                    xytext=(-8, -16 if key == "attention" else 9), ha="right", fontsize=9, color=color,
+                    fontweight="bold", bbox=dict(boxstyle="round,pad=0.2", fc="white", ec=color, lw=0.6))
     ax.axvline(mark, color="#9aa5b1", linestyle=":", linewidth=1.2)
+    # how many steps earlier does attention reach a chosen loss?
+    xb, xa = first_below(sb[:upto], thr), first_below(sa[:upto], thr)
+    ax.axhline(thr, color="#c0392b", linestyle="--", linewidth=0.9, alpha=0.7)
+    ax.text(upto * 0.995, thr, f" loss = {thr}", color="#c0392b", fontsize=8.5, va="bottom", ha="right")
+    if xb and xa:
+        ax.scatter([xb, xa], [thr, thr], color=[GREY, BLUE], s=48, zorder=6, edgecolor="white")
+        if xb != xa:
+            ax.annotate("", xy=(xa, thr), xytext=(xb, thr),
+                        arrowprops=dict(arrowstyle="<->", color="#c0392b", linewidth=1.4))
+            ax.annotate(f"attention gets there {abs(xb - xa)} steps {'earlier' if xa < xb else 'later'}\n"
+                        f"(step {xa} vs step {xb})", ((xa + xb) / 2, thr), textcoords="offset points",
+                        xytext=(0, -34), ha="center", fontsize=8.5, color="#c0392b",
+                        bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#c0392b", lw=0.6))
+    if S.get("stopped_early") and upto >= n:
+        ax.axvline(n, color="#c0392b", linewidth=1.6)
+        ax.text(n, 0.02, "early stop ", transform=ax.get_xaxis_transform(), color="#c0392b", fontsize=9,
+                va="bottom", ha="right", rotation=90)
     ax.set_yscale(yscale)
-    ax.set_xlim(0, upto + max(1, upto * 0.02))
     ax.grid(True, which="major", color="#e4e7eb", linewidth=0.8)
     if yscale == "log":
         ax.grid(True, which="minor", color="#f0f2f4", linewidth=0.5)
-    ax.set_xlabel("Training step (one step = one batch of 64 dates)")
     ax.set_ylabel("Loss per token" + (" (log scale)" if yscale == "log" else ""))
     ax.set_title(f"Loss per token over the first {upto} training steps", fontsize=11, loc="left")
-    ax.legend(frameon=False, loc="upper right")
+    leg = ax.legend(frameon=True, facecolor="white", edgecolor="none", framealpha=0.92, loc="upper right",
+                    fontsize=8.5)
+    leg.set_zorder(10)
     clean(ax)
-    fig.tight_layout()
+    # second panel: how many times lower is the loss with attention?
+    ax2.axhline(1, color=GREY, linewidth=1)
+    ax2.plot(xs, ratio[:upto], color=BLUE, linewidth=2)
+    ax2.fill_between(xs, 1, ratio[:upto], where=[r > 1 for r in ratio[:upto]], color=BLUE, alpha=0.12,
+                     linewidth=0)
+    ax2.axvline(mark, color="#9aa5b1", linestyle=":", linewidth=1.2)
+    ax2.set_yscale("log")
+    top_r = max([r for r in ratio[:upto] if r == r] + [1.5])
+    ax2.set_ylim(min(0.8, min([r for r in ratio[:upto] if r == r] + [1]) * 0.9), top_r * 1.45)
+    ticks = [t for t in (0.5, 1, 2, 3, 5, 10, 20, 50, 100) if ax2.get_ylim()[0] <= t <= ax2.get_ylim()[1]]
+    ax2.set_yticks(ticks)
+    ax2.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}x"))
+    ax2.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax2.set_ylabel("Loss without ÷\nloss with attention", fontsize=8.5)
+    ax2.set_xlabel("Training step (one step = one batch of 64 dates)")
+    ax2.text(upto * 0.995, 1, "1x = no difference ", color=GREY, fontsize=8, ha="right", va="bottom")
+    finite = [(r, i + 1) for i, r in enumerate(ratio[:upto]) if r == r]
+    if finite:
+        rmax, xmax = max(finite)
+        ax2.annotate(f"peak {rmax:.1f}x at step {xmax}", (xmax, rmax), textcoords="offset points",
+                     xytext=(12, -4), fontsize=8.5, color=BLUE)
+    ax2.grid(True, which="major", color="#e4e7eb", linewidth=0.8)
+    clean(ax2)
+    fig.subplots_adjust(left=0.11, right=0.98, top=0.95, bottom=0.09)
     show(fig)
+    st.caption("Solid lines: loss on the training batches. Dashed lines: loss on validation dates the model "
+               "never trains on. If the dashed line stays high or rises while the solid line keeps falling, "
+               "the model is memorizing (overfitting). The shaded band is the gap between the two models. "
+               "The lower panel shows how many times larger the loss is without attention.")
 
-    lb, la = smooth(L["basic"], window)[mark - 1], smooth(L["attention"], window)[mark - 1]
+    lb, la = sb[mark - 1], sa[mark - 1]
     d1, d2, d3 = st.columns(3)
     with d1:
         card(f"Step {mark}: without attention", f"{lb:.4f}", f"loss per token (average of {window})", "neutral")
     with d2:
         card(f"Step {mark}: with attention", f"{la:.4f}", f"loss per token (average of {window})", "neutral")
     with d3:
-        ratio = lb / la if la > 0 else float("inf")
-        card("Attention vs no attention", f"{ratio:.1f}x lower" if ratio >= 1 else f"{1 / ratio:.1f}x higher",
-             f"at step {mark}", "good" if ratio >= 1 else "bad")
+        rr = lb / la if la > 0 else float("inf")
+        card("Attention vs no attention", f"{rr:.1f}x lower" if rr >= 1 else f"{1 / rr:.1f}x higher",
+             f"at step {mark}", "good" if rr >= 1 else "bad")
 
     thr_rows = []
-    for thr in (1.0, 0.1, 0.01):
-        sb, sa = first_below(smooth(L["basic"], 20), thr), first_below(smooth(L["attention"], 20), thr)
-        thr_rows.append({"Loss falls below": thr,
-                         "Without attention (step)": sb if sb else "not reached",
-                         "With attention (step)": sa if sa else "not reached"})
+    for t in (1.0, 0.1, 0.01):
+        b_, a_ = first_below(smooth(L["basic"], 20), t), first_below(smooth(L["attention"], 20), t)
+        thr_rows.append({"Loss falls below": t,
+                         "Without attention (step)": str(b_) if b_ else "not reached",
+                         "With attention (step)": str(a_) if a_ else "not reached"})
     st.markdown("##### How fast does each model learn?")
     st.dataframe(pd.DataFrame(thr_rows), hide_index=True, width="stretch")
-    st.caption("Steps needed before the smoothed loss (20 steps) first drops below each value. "
-               "Both models can reach 100% on unseen dates; attention mainly gets there in fewer steps.")
+    st.caption("Steps needed before the smoothed loss (20 steps) first drops below each value.")
+
+    if V["basic"]:
+        st.markdown("##### Best validation loss")
+        st.dataframe(pd.DataFrame([{
+            "Model": NAMES[k],
+            "Best validation loss": f"{min(p[1] for p in V[k]):.4f}",
+            "At step": str(min(V[k], key=lambda p: p[1])[0]),
+            "Last validation loss": f"{V[k][-1][1]:.4f}",
+            "Last training loss": f"{L[k][-1]:.4f}",
+        } for k in NAMES]), hide_index=True, width="stretch")
 
     with st.expander("Show the numbers"):
         marks = sorted({m for m in (1, 100, 500, n) if m <= n})
