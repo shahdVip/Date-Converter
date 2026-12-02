@@ -258,20 +258,21 @@ def train_custom(steps, progress=None):
     return models, results
 
 
-def make_split(train_n, test_n=400, val_n=400, seed=0):
-    """Experiment split: a fixed test set and validation set, and a training set of `train_n` dates
-    taken from the remaining dates. The report's example stays in the test set."""
+TRAIN_SHARE = 0.70       # 7 : 3 split -> 70% of all dates for training, 30% for testing
+VAL_SHARE = 0.10         # part of the training share kept aside to watch the loss (early stopping)
+
+
+def make_split(seed=0):
+    """Fixed 3:7 train/test split of all dates. Ten percent of the training share is held out as a
+    validation set (used for early stopping, never trained on). The report's example is a test date."""
     random.seed(seed)
     days = [d for d in all_days() if d != DEMO]
     random.shuffle(days)
-    test = days[:test_n - 1] + [DEMO]
-    val = days[test_n - 1:test_n - 1 + val_n]
-    rest = days[test_n - 1 + val_n:]
-    return rest[:train_n], val, test
-
-
-def max_train_dates(test_n=400, val_n=400):
-    return len(all_days()) - 1 - (test_n - 1) - val_n
+    total = len(days) + 1
+    n_train_all = round(TRAIN_SHARE * total)
+    n_val = round(VAL_SHARE * n_train_all)
+    train_all, test = days[:n_train_all], days[n_train_all:] + [DEMO]
+    return train_all[n_val:], train_all[:n_val], test
 
 
 @torch.no_grad()
@@ -283,13 +284,13 @@ def eval_loss(model, dates):
     return F.cross_entropy(logits.reshape(-1, logits.size(-1)), trg.reshape(-1)).item()
 
 
-def train_experiment(train_n, max_steps=STEPS, early_stop=False, patience=5, min_gain=0.01,
+def train_experiment(max_steps=STEPS, early_stop=False, patience=4, min_gain=0.20,
                      eval_every=25, progress=None):
     """Trains both models side by side on the same batches (same step count, fair comparison).
     Every `eval_every` steps the validation loss of each model is measured. With early stopping on,
-    training stops for BOTH models as soon as one of them has not improved its validation loss by
-    at least `min_gain` (relative) for `patience` checks in a row."""
-    train, val, test = make_split(train_n)
+    training stops for BOTH models as soon as one of them has improved its validation loss by less than
+    `min_gain` (relative) over the last `patience` checks, i.e. over `patience * eval_every` steps."""
+    train, val, test = make_split()
     random.seed(0)
     torch.manual_seed(0)
     models = build_models()
@@ -314,12 +315,11 @@ def train_experiment(train_n, max_steps=STEPS, early_stop=False, patience=5, min
             hist[k].append(loss.item())
         if step % eval_every == 0 or step == max_steps:
             for k, model in models.items():
-                v = eval_loss(model, val)
-                val_hist[k].append([step, v])
-                if v < best[k] * (1 - min_gain):
-                    best[k], bad[k] = v, 0
-                else:
-                    bad[k] += 1
+                val_hist[k].append([step, eval_loss(model, val)])
+                vals = val_hist[k]
+                # gain over the last `patience` checks (patience * eval_every steps)
+                gain = 1 - vals[-1][1] / vals[-patience - 1][1] if len(vals) > patience else 1.0
+                bad[k] = patience if gain < min_gain else 0
             if early_stop and any(b >= patience for b in bad.values()):
                 stopped_at = step
                 stopper = [k for k, b in bad.items() if b >= patience]

@@ -14,7 +14,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 
+import importlib
+
 import core
+if not hasattr(core, "TRAIN_SHARE"):              # a stale copy of core.py was loaded: reload it from disk
+    core = importlib.reload(core)
 import diagram
 import gradients
 
@@ -171,30 +175,30 @@ with st.sidebar:
         st.info("Part of the training data")
     st.divider()
     st.header("Experiment")
-    total_days = len(core.all_days())
-    sizes = [20, 50, 100, 200, 500, 1000, 2000, 5000, core.max_train_dates()]
-    train_n = st.select_slider(
-        "Training data", sizes, value=sizes[-1],
-        format_func=lambda n: f"{n:,} dates ({100 * n / total_days:.1f}%)",
-        help="How many dates the models may learn from. The test set (400 dates) and a validation set "
-             "(400 dates) are always kept apart, so a smaller training set means a bigger share of "
-             "unseen dates.")
+    if not hasattr(core, "TRAIN_SHARE"):
+        st.error(f"core.py is out of date. Loaded from: {core.__file__}")
+        st.stop()
+    st.caption(f"Fixed data split: {round(100 * core.TRAIN_SHARE)}% of all dates for training, "
+               f"{round(100 * (1 - core.TRAIN_SHARE))}% for testing (7 : 3). A tenth of the training share "
+               f"is held out to watch the validation loss.")
     max_steps = st.slider("Maximum training steps", 100, 3000, SAVED_STEPS, step=100)
     early = st.toggle("Early stopping", value=False,
                       help="Both models train side by side on the same batches. Training stops for BOTH as "
                            "soon as one of them stops improving on the validation dates.")
-    patience = 5
+    patience, min_gain = 4, 0.20
     if early:
-        patience = st.slider("Patience (checks)", 2, 20, 5,
-                             help="One check every 25 steps. Stop when a model has not improved its "
-                                  "validation loss by 1% in this many checks in a row.")
+        patience = st.slider("Window (checks of 25 steps)", 2, 20, 4,
+                             help="Look back this many checks (one check every 25 steps).")
+        min_gain = st.slider("Minimum improvement (%)", 1, 50, 20,
+                             help="Stop when a model's validation loss improved by less than this over "
+                                  "the window.") / 100
     if st.button("Train both models", type="primary", width="stretch"):
         bar = st.progress(0.0, text="Training...")
 
         def _progress(step, steps):
             bar.progress(step / steps, text=f"Training both models: step {step}/{steps}")
 
-        st.session_state["custom"] = core.train_experiment(train_n, max_steps, early, patience,
+        st.session_state["custom"] = core.train_experiment(max_steps, early, patience, min_gain,
                                                            progress=_progress)
         st.rerun()
     if st.session_state.get("custom"):
